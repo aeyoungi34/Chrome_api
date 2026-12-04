@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ClipMind</title>
+    <link rel="stylesheet" href="sidepanel.css">
+    <script src="../shared/messages.js" defer></script>
+    <script src="../services/ai/summarizer.js" defer></script>
+    <script src="../services/ai/gemini.js" defer></script>
+    <script src="../services/storage.js" defer></script>
+    <script src="sidepanel.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header class="header">
+        <h1>ClipMind</h1>
+        <p>중요한 내용을 모아 다시 찾아보세요.</p>
+      </header>
+      <nav class="view-tabs" aria-label="사이드 패널 화면">
+        <button id="summary-view-button" class="view-tab" type="button" aria-pressed="true">요약</button>
+        <button id="saved-view-button" class="view-tab" type="button" aria-pressed="false">
+          저장 <span id="saved-count" class="saved-count" aria-label="저장한 요약 개수">0</span>
+        </button>
+      </nav>
+      <div id="summary-view">
+        <section aria-labelledby="selection-heading">
+          <h2 id="selection-heading">선택한 텍스트</h2>
+          <p id="status" role="status" aria-live="polite">
+            웹페이지에서 텍스트를 선택하고 요약하기 버튼을 눌러 시작하세요.
+          </p>
+          <p id="selection-count" class="selection-count" hidden></p>
+          <button id="summarize-button" class="primary-button" type="button" hidden disabled>
+            다시 요약하기
+          </button>
+          <p id="ai-status" role="status" aria-live="polite" hidden></p>
+          <progress id="model-progress" max="1" value="0" aria-label="요약 모델 다운로드 진행률" hidden></progress>
+        </section>
+        <section id="summary-section" aria-labelledby="summary-heading" hidden>
+          <h2 id="summary-heading">요약 결과</h2>
+          <label for="summary-output">필요하면 요약문을 수정할 수 있습니다.</label>
+          <textarea id="summary-output" class="summary-output" rows="5"></textarea>
+          <label for="summary-category">저장할 카테고리</label>
+          <select id="summary-category" class="category-select"></select>
+          <div class="button-row">
+            <button id="save-summary-button" class="secondary-button" type="button" hidden>요약 결과 저장</button>
+          </div>
+          <p id="save-status" class="selection-count" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+      <section id="saved-view" aria-labelledby="saved-heading" hidden>
+        <h2 id="saved-heading">저장한 요약</h2>
+        <div class="saved-toolbar">
+          <button id="category-manager-open" class="secondary-button" type="button">카테고리 관리</button>
+        </div>
+        <p id="saved-status" class="selection-count" role="status" aria-live="polite"></p>
+        <div id="saved-list" class="saved-list"></div>
+      </section>
+      <dialog id="file-rename-dialog" class="management-dialog" aria-labelledby="file-rename-heading">
+        <form id="file-rename-form">
+          <h2 id="file-rename-heading">파일 이름 변경</h2>
+          <label for="file-name-input">파일 이름</label>
+          <input id="file-name-input" class="management-input" type="text" maxlength="100" required>
+          <p id="file-rename-status" class="selection-count" role="status" aria-live="polite"></p>
+          <div class="button-row">
+            <button class="primary-button" type="submit">변경 저장</button>
+            <button id="file-rename-cancel" class="secondary-button" type="button">취소</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="category-manager-dialog" class="management-dialog" aria-labelledby="category-manager-heading">
+        <div class="dialog-heading">
+          <h2 id="category-manager-heading">카테고리 관리</h2>
+          <button id="category-manager-close" class="secondary-button" type="button">닫기</button>
+        </div>
+        <form id="category-create-form">
+          <label for="category-name-input">새 카테고리 이름</label>
+          <input id="category-name-input" class="management-input" type="text" maxlength="50" required>
+          <button id="category-submit-button" class="primary-button" type="submit">카테고리 추가</button>
+        </form>
+        <p id="category-manager-status" class="selection-count" role="status" aria-live="polite"></p>
+        <h3>카테고리 목록</h3>
+        <div id="category-manager-list" class="category-manager-list"></div>
+      </dialog>
+      <dialog id="gemini-settings-dialog" class="gemini-settings-dialog" aria-labelledby="gemini-settings-heading">
+        <div class="dialog-heading">
+          <h2 id="gemini-settings-heading">Gemini API 설정</h2>
+          <button id="gemini-settings-close" class="secondary-button" type="button">닫기</button>
+        </div>
+        <p>한국어 요약에는 Gemini API 키가 필요합니다. 키는 이 기기에만 저장됩니다. 연결 확인은 선택한 텍스트를 전송하지 않습니다.</p>
+        <p>요약 요청 시 선택한 텍스트가 Google에 전송됩니다. 무료 이용 데이터 처리 정책과 요금 가능성을 확인하고, 민감한 내용은 보내지 마세요.</p>
+        <p><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio에서 API 키 만들기</a></p>
+        <label for="gemini-api-key">Gemini API 키</label>
+        <div class="api-key-row">
+          <input id="gemini-api-key" type="password" autocomplete="new-password" spellcheck="false">
+          <button id="gemini-api-key-toggle" class="secondary-button" type="button" aria-pressed="false">키 보기</button>
+        </div>
+        <p id="gemini-key-status" class="selection-count" role="status" aria-live="polite"></p>
+        <div class="button-row">
+          <button id="gemini-save-key" class="secondary-button" type="button" disabled>지금 저장</button>
+          <button id="gemini-remove-key" class="secondary-button" type="button" disabled>저장된 키 삭제</button>
+          <button id="gemini-verify-key" class="secondary-button" type="button">API 연결 확인</button>
+        </div>
+        <p id="gemini-verify-status" class="selection-count" role="status" aria-live="polite"></p>
+        <button id="gemini-permission-button" class="secondary-button" type="button">
+          Google API 접근 권한 허용
+        </button>
+        <p id="gemini-permission-status" class="selection-count" role="status" aria-live="polite"></p>
+        <label class="consent-label" for="gemini-consent">
+          <input id="gemini-consent" type="checkbox">
+          이번 요약을 위해 선택한 텍스트를 Google Gemini API로 보내는 데 동의합니다.
+        </label>
+        <button id="gemini-submit" class="primary-button" type="button" disabled>저장 후 동의하고 요약하기</button>
+        <p id="gemini-submit-status" role="status" aria-live="polite"></p>
+      </dialog>
+    </main>
+  </body>
+</html>
