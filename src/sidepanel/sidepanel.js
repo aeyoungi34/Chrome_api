@@ -5,15 +5,28 @@ const aiStatusElement = document.querySelector("#ai-status");
 const modelProgressElement = document.querySelector("#model-progress");
 const summarySectionElement = document.querySelector("#summary-section");
 const summaryOutputElement = document.querySelector("#summary-output");
+const translationControlsElement = document.querySelector("#translation-controls");
+const translateSummaryButton = document.querySelector("#translate-summary-button");
+const translationProgressElement = document.querySelector("#translation-progress");
+const translationStatusElement = document.querySelector("#translation-status");
+const translationResultElement = document.querySelector("#translation-result");
+const translationOutputElement = document.querySelector("#translation-output");
 const saveSummaryButton = document.querySelector("#save-summary-button");
 const saveStatusElement = document.querySelector("#save-status");
 const summaryViewElement = document.querySelector("#summary-view");
+const newSummaryToolbarElement = document.querySelector("#new-summary-toolbar");
+const newSummaryButton = document.querySelector("#new-summary-button");
 const savedViewElement = document.querySelector("#saved-view");
+const searchResultsViewElement = document.querySelector("#search-results-view");
 const summaryViewButton = document.querySelector("#summary-view-button");
 const savedViewButton = document.querySelector("#saved-view-button");
 const savedCountElement = document.querySelector("#saved-count");
 const savedStatusElement = document.querySelector("#saved-status");
 const savedListElement = document.querySelector("#saved-list");
+const globalSearchInput = document.querySelector("#global-search-input");
+const globalSearchClearButton = document.querySelector("#global-search-clear");
+const searchResultsStatusElement = document.querySelector("#search-results-status");
+const searchResultsListElement = document.querySelector("#search-results-list");
 const summaryCategorySelect = document.querySelector("#summary-category");
 const categoryManagerOpenButton = document.querySelector("#category-manager-open");
 const categoryManagerDialog = document.querySelector("#category-manager-dialog");
@@ -48,6 +61,9 @@ let selectedTextValue = "";
 let selectedSourceUrl = "";
 let selectedPageTitle = "";
 let detectedLanguage = null;
+let translationSourceSummary = "";
+let savedSummaryIdForCurrentSelection = null;
+let savedSummaryTextForCurrentSelection = "";
 let selectionRevision = 0;
 let lastSelectionId = null;
 let lastDuplicateSelectionLogId = null;
@@ -62,6 +78,10 @@ let activeView = "summary";
 let savedListRevision = 0;
 let savedSummaries = [];
 let savedFolders = [];
+let savedSummariesLoaded = false;
+let savedSummariesLoadFailed = false;
+let savedSearchDiagnosticTimer = null;
+let lastSavedSearchDiagnosticSignature = "";
 let renamingSummaryId = null;
 let editingFolderId = null;
 
@@ -90,18 +110,47 @@ function getSafeSourceUrl(value) {
 }
 
 function displaySummary(summary) {
-  summaryOutputElement.value = summary.trim();
+  const trimmedSummary = summary.trim();
+  if (translationSourceSummary !== trimmedSummary) {
+    clearTranslation();
+  }
+  summaryOutputElement.value = trimmedSummary;
   summarySectionElement.hidden = false;
+  translationControlsElement.hidden = detectedLanguage !== "en";
+  translateSummaryButton.disabled = false;
   saveSummaryButton.hidden = false;
   saveSummaryButton.disabled = false;
   saveStatusElement.textContent = "";
 }
 
+function clearTranslation(message) {
+  translationSourceSummary = "";
+  translationOutputElement.value = "";
+  translationResultElement.hidden = true;
+  translationProgressElement.hidden = true;
+  translationProgressElement.value = 0;
+  translationStatusElement.textContent = message || "";
+  translateSummaryButton.textContent = "한국어로 번역";
+}
+
+summaryOutputElement.addEventListener("input", () => {
+  if (translationSourceSummary && translationSourceSummary !== summaryOutputElement.value.trim()) {
+    clearTranslation("요약문이 바뀌었습니다. 번역을 다시 생성해 주세요.");
+  }
+});
+
+function updateVisibleView() {
+  const hasSearchQuery = Boolean(globalSearchInput.value.trim());
+  const isSavedView = activeView === "saved";
+  summaryViewElement.hidden = hasSearchQuery || isSavedView;
+  savedViewElement.hidden = hasSearchQuery || !isSavedView;
+  searchResultsViewElement.hidden = !hasSearchQuery;
+}
+
 function updateActiveView(view) {
   activeView = view;
   const isSavedView = view === "saved";
-  summaryViewElement.hidden = isSavedView;
-  savedViewElement.hidden = !isSavedView;
+  updateVisibleView();
   summaryViewButton.setAttribute("aria-pressed", String(!isSavedView));
   savedViewButton.setAttribute("aria-pressed", String(isSavedView));
   console.debug("[ClipMind:storage]", {
@@ -172,6 +221,172 @@ function renderCategoryManager() {
   }
 }
 
+function getSavedSearchTerms(query) {
+  return query
+    .normalize("NFC")
+    .toLocaleLowerCase("ko-KR")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function createSearchHighlightPattern(terms) {
+  if (terms.length === 0) {
+    return null;
+  }
+
+  const alternatives = [...terms]
+    .sort((first, second) => second.length - first.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(alternatives.join("|"), "giu");
+}
+
+function getHighlightedTextParts(value, matcher) {
+  if (!matcher) {
+    return [{ text: value, highlighted: false }];
+  }
+
+  const normalizedValue = value.normalize("NFC");
+  const parts = [];
+  let lastIndex = 0;
+
+  for (const match of normalizedValue.matchAll(matcher)) {
+    const matchIndex = match.index;
+    if (matchIndex > lastIndex) {
+      parts.push({
+        text: normalizedValue.slice(lastIndex, matchIndex),
+        highlighted: false
+      });
+    }
+    parts.push({
+      text: match[0],
+      highlighted: true
+    });
+    lastIndex = matchIndex + match[0].length;
+  }
+
+  if (lastIndex < normalizedValue.length) {
+    parts.push({
+      text: normalizedValue.slice(lastIndex),
+      highlighted: false
+    });
+  }
+  return parts.length > 0 ? parts : [{ text: value, highlighted: false }];
+}
+
+function renderHighlightedText(element, value, matcher) {
+  const parts = getHighlightedTextParts(value, matcher);
+  if (parts.length === 1 && !parts[0].highlighted) {
+    element.textContent = parts[0].text;
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const part of parts) {
+    if (part.highlighted) {
+      const mark = document.createElement("mark");
+      mark.className = "search-highlight";
+      mark.textContent = part.text;
+      fragment.append(mark);
+    } else {
+      fragment.append(document.createTextNode(part.text));
+    }
+  }
+  element.replaceChildren(fragment);
+}
+
+function getSavedSearchResults(items, terms) {
+  if (terms.length === 0) {
+    return items;
+  }
+
+  return items.filter((item) => {
+    const searchableText = [
+      item.pageTitle,
+      item.fileName,
+      item.summary,
+      item.translation,
+      item.sourceUrl
+    ]
+      .filter((value) => typeof value === "string")
+      .join(" ")
+      .normalize("NFC")
+      .toLocaleLowerCase("ko-KR");
+    return terms.every((term) => searchableText.includes(term));
+  });
+}
+
+function renderGlobalSearchResults(items, query) {
+  searchResultsListElement.replaceChildren();
+  const searchTerms = getSavedSearchTerms(query);
+  const matchingItems = getSavedSearchResults(items, searchTerms);
+  const searchHighlightPattern = createSearchHighlightPattern(searchTerms);
+  if (matchingItems.length === 0) {
+    searchResultsStatusElement.textContent = "검색 결과가 없습니다. 다른 키워드로 검색해 보세요.";
+    return 0;
+  }
+
+  searchResultsStatusElement.textContent =
+    `${matchingItems.length.toLocaleString("ko-KR")}개의 검색 결과`;
+
+  for (const item of matchingItems) {
+    const result = document.createElement("article");
+    result.className = "search-result-card";
+
+    const category = savedFolders.find((folder) => folder.id === item.folderId);
+    const categoryLabel = document.createElement("p");
+    categoryLabel.className = "search-result-category";
+    categoryLabel.textContent = category ? category.name : "카테고리 없음";
+    result.append(categoryLabel);
+
+    const title = document.createElement("h3");
+    title.className = "search-result-title";
+    renderHighlightedText(title, item.pageTitle || item.fileName || "제목 없음", searchHighlightPattern);
+    result.append(title);
+
+    if (item.fileName && item.fileName !== item.pageTitle) {
+      const fileName = document.createElement("p");
+      fileName.className = "saved-item-file-name";
+      fileName.append(document.createTextNode("파일명: "));
+      const fileNameValue = document.createElement("span");
+      renderHighlightedText(fileNameValue, item.fileName, searchHighlightPattern);
+      fileName.append(fileNameValue);
+      result.append(fileName);
+    }
+
+    const summary = document.createElement("p");
+    summary.className = "search-result-body";
+    renderHighlightedText(summary, item.summary, searchHighlightPattern);
+    result.append(summary);
+
+    if (item.translation) {
+      const translationLabel = document.createElement("p");
+      translationLabel.className = "search-result-translation-label";
+      translationLabel.textContent = "한국어 번역";
+      const translation = document.createElement("p");
+      translation.className = "search-result-body";
+      renderHighlightedText(translation, item.translation, searchHighlightPattern);
+      result.append(translationLabel, translation);
+    }
+
+    if (item.sourceUrl) {
+      const sourceUrl = getSafeSourceUrl(item.sourceUrl);
+      if (sourceUrl) {
+        const sourceLink = document.createElement("a");
+        sourceLink.className = "search-result-link";
+        sourceLink.href = sourceUrl;
+        sourceLink.target = "_blank";
+        sourceLink.rel = "noopener noreferrer";
+        sourceLink.textContent = "원문 페이지 열기";
+        result.append(sourceLink);
+      }
+    }
+
+    searchResultsListElement.append(result);
+  }
+  return matchingItems.length;
+}
+
 function renderSavedSummaries(items) {
   savedListElement.replaceChildren();
   savedSummaries = items;
@@ -232,6 +447,16 @@ function renderSavedSummaries(items) {
       summaryText.textContent = item.summary;
       itemContent.append(summaryText);
 
+      if (item.translation) {
+        const translationLabel = document.createElement("p");
+        translationLabel.className = "saved-item-meta";
+        translationLabel.textContent = "한국어 번역";
+        const translationText = document.createElement("p");
+        translationText.className = "saved-item-summary";
+        translationText.textContent = item.translation;
+        itemContent.append(translationLabel, translationText);
+      }
+
       const metadata = document.createElement("p");
       metadata.className = "saved-item-meta";
       const createdAt = new Date(item.createdAt);
@@ -283,6 +508,19 @@ function renderSavedSummaries(items) {
       });
       actions.append(categorySelect, renameButton);
 
+      if (item.summaryLang === "en") {
+        const translationStatus = document.createElement("span");
+        translationStatus.className = "selection-count";
+        const translateButton = document.createElement("button");
+        translateButton.type = "button";
+        translateButton.className = "secondary-button";
+        translateButton.textContent = item.translation ? "번역 다시 하기" : "번역하기";
+        translateButton.addEventListener("click", () => {
+          void translateSavedSummary(item, translateButton, translationStatus);
+        });
+        actions.append(translateButton, translationStatus);
+      }
+
       const deleteButton = document.createElement("button");
       deleteButton.type = "button";
       deleteButton.className = "delete-saved-button";
@@ -304,6 +542,100 @@ function renderSavedSummaries(items) {
     }
 
     savedListElement.append(categoryDetails);
+  }
+}
+
+function scheduleSavedSearchDiagnostic(query, resultCount) {
+  if (savedSearchDiagnosticTimer !== null) {
+    window.clearTimeout(savedSearchDiagnosticTimer);
+  }
+
+  const queryCharacterCount = Array.from(query).length;
+  const status = !query
+    ? "cleared"
+    : savedSummariesLoadFailed
+      ? "failure"
+      : !savedSummariesLoaded
+        ? "processing"
+        : resultCount > 0
+          ? "success"
+          : "no-results";
+  const signature = `${status}:${queryCharacterCount}:${resultCount}:${savedSummaries.length}`;
+  savedSearchDiagnosticTimer = window.setTimeout(() => {
+    if (signature !== lastSavedSearchDiagnosticSignature) {
+      console.debug("[ClipMind:search]", {
+        event: "global-search-rendered",
+        status,
+        queryCharacterCount,
+        resultCount,
+        itemCount: savedSummaries.length
+      });
+      lastSavedSearchDiagnosticSignature = signature;
+    }
+    savedSearchDiagnosticTimer = null;
+  }, 350);
+}
+
+function handleGlobalSearchInput() {
+  const query = globalSearchInput.value.trim();
+  globalSearchClearButton.hidden = !query;
+  updateVisibleView();
+  let resultCount = 0;
+
+  if (!query) {
+    searchResultsStatusElement.textContent = "";
+    searchResultsListElement.replaceChildren();
+    if (activeView === "saved" && savedSummariesLoaded) {
+      renderSavedSummaries(savedSummaries);
+    }
+  } else if (savedSummariesLoadFailed) {
+    searchResultsStatusElement.textContent = "저장한 요약을 불러오지 못했습니다. 저장소 상태를 확인해 주세요.";
+  } else if (!savedSummariesLoaded) {
+    searchResultsStatusElement.textContent = "저장한 요약을 불러오는 중입니다.";
+  } else {
+    resultCount = renderGlobalSearchResults(savedSummaries, query);
+  }
+
+  scheduleSavedSearchDiagnostic(query, resultCount);
+}
+
+globalSearchInput.addEventListener("input", handleGlobalSearchInput);
+globalSearchClearButton.addEventListener("click", () => {
+  globalSearchInput.value = "";
+  handleGlobalSearchInput();
+  globalSearchInput.focus();
+});
+
+async function translateSavedSummary(item, button, status) {
+  button.disabled = true;
+  status.textContent = "저장된 요약을 번역하고 있습니다.";
+  console.debug("[ClipMind:translation]", {
+    event: "saved-translation-started",
+    status: "processing",
+    characterCount: Array.from(item.summary).length
+  });
+  try {
+    const translation = await ClipMindTranslator.translate(item.summary, (progress) => {
+      const percent = Math.round(Math.max(0, Math.min(1, progress)) * 100);
+      status.textContent = `번역 모델을 준비하고 있습니다 (${percent}%).`;
+    });
+    await ClipMindStorage.updateSummary(item.id, { translation });
+    console.debug("[ClipMind:translation]", {
+      event: "saved-translation-persisted",
+      status: "success",
+      translationCharacterCount: Array.from(translation).length
+    });
+    await loadSavedSummaries();
+  } catch (error) {
+    console.debug("[ClipMind:translation]", {
+      event: "saved-translation-failed",
+      status: "failure",
+      errorName: error instanceof Error ? error.name : "UnknownError"
+    });
+    status.textContent = error instanceof Error && error.name.startsWith("ClipMindTranslation")
+      ? error.message
+      : "번역하지 못했습니다. 다시 시도해 주세요.";
+    button.disabled = false;
   }
 }
 
@@ -503,15 +835,23 @@ async function loadSavedSummaries() {
     if (requestRevision !== savedListRevision) {
       return;
     }
+    savedSummariesLoaded = true;
+    savedSummariesLoadFailed = false;
     savedFolders = folders;
     populateCategoryControls();
     renderCategoryManager();
     savedCountElement.textContent = items.length.toLocaleString("ko-KR");
     renderSavedSummaries(items);
+    const query = globalSearchInput.value.trim();
+    if (query) {
+      const resultCount = renderGlobalSearchResults(items, query);
+      scheduleSavedSearchDiagnostic(query, resultCount);
+    }
   } catch (error) {
     if (requestRevision !== savedListRevision) {
       return;
     }
+    savedSummariesLoadFailed = true;
     console.debug("[ClipMind:storage]", {
       event: "summaries-load-failed",
       errorName: error instanceof Error ? error.name : "UnknownError"
@@ -519,6 +859,10 @@ async function loadSavedSummaries() {
     savedStatusElement.textContent = error instanceof Error && error.name.startsWith("ClipMindStorage")
       ? error.message
       : "저장한 요약을 불러오지 못했습니다. 저장소 상태를 확인해 주세요.";
+    if (globalSearchInput.value.trim()) {
+      searchResultsStatusElement.textContent = "저장한 요약을 불러오지 못했습니다. 저장소 상태를 확인해 주세요.";
+      scheduleSavedSearchDiagnostic(globalSearchInput.value.trim(), 0);
+    }
   }
 }
 
@@ -528,20 +872,32 @@ async function refreshSavedSummaryCount() {
       ClipMindStorage.getSummaries(),
       ClipMindStorage.getFolders()
     ]);
+    savedSummaries = items;
+    savedSummariesLoaded = true;
+    savedSummariesLoadFailed = false;
     savedFolders = folders;
     populateCategoryControls();
     renderCategoryManager();
     savedCountElement.textContent = items.length.toLocaleString("ko-KR");
-    if (activeView === "saved") {
+    const query = globalSearchInput.value.trim();
+    if (query) {
+      const resultCount = renderGlobalSearchResults(items, query);
+      scheduleSavedSearchDiagnostic(query, resultCount);
+    } else if (activeView === "saved") {
       renderSavedSummaries(items);
     }
   } catch (error) {
+    savedSummariesLoadFailed = true;
     console.debug("[ClipMind:storage]", {
       event: "saved-count-refresh-failed",
       errorName: error instanceof Error ? error.name : "UnknownError"
     });
     if (activeView === "saved") {
       savedStatusElement.textContent = "저장 개수를 확인하지 못했습니다. 저장한 요약을 다시 불러와 주세요.";
+    }
+    if (globalSearchInput.value.trim()) {
+      searchResultsStatusElement.textContent = "저장한 요약을 불러오지 못했습니다. 저장소 상태를 확인해 주세요.";
+      scheduleSavedSearchDiagnostic(globalSearchInput.value.trim(), 0);
     }
   }
 }
@@ -617,9 +973,13 @@ function showSelection(selection) {
   selectedSourceUrl = getSafeSourceUrl(selection.sourceUrl);
   selectedPageTitle = typeof selection.pageTitle === "string" ? selection.pageTitle : "";
   detectedLanguage = null;
+  savedSummaryIdForCurrentSelection = null;
+  savedSummaryTextForCurrentSelection = "";
   geminiConsentInput.checked = false;
   geminiSubmitStatusElement.textContent = "";
   summaryOutputElement.value = "";
+  clearTranslation();
+  translationControlsElement.hidden = true;
   summarySectionElement.hidden = true;
   saveSummaryButton.hidden = true;
   saveSummaryButton.disabled = false;
@@ -630,8 +990,10 @@ function showSelection(selection) {
   summarizeButton.hidden = true;
   summarizeButton.disabled = true;
   setAiStatus("");
+  newSummaryButton.disabled = false;
   selectionCountElement.hidden = false;
   selectionCountElement.textContent = `${characterCount.toLocaleString("ko-KR")}자 선택됨`;
+  newSummaryToolbarElement.hidden = false;
   if (characterCount < 100) {
     statusElement.textContent = "너무 짧아요. 100자 이상 선택해 주세요.";
     console.debug("[ClipMind:summary]", {
@@ -647,14 +1009,56 @@ function showSelection(selection) {
       characterCount
     });
   } else {
-    statusElement.textContent = "선택한 텍스트를 확인했습니다. 요약을 시작합니다.";
-    setAiStatus("요약을 준비하고 있습니다.");
+    statusElement.textContent = "요약을 시작합니다.";
     console.debug("[ClipMind:summary]", {
       event: "selection-validated",
       characterCount
     });
     void summarizeSelection();
   }
+}
+
+function startNewSummary() {
+  const hadSelection = Boolean(selectedTextValue);
+  const hadSummary = Boolean(summaryOutputElement.value.trim());
+  selectionRevision += 1;
+  pendingGeminiSummaryRevision = null;
+  if (geminiSettingsDialog.open) {
+    geminiSettingsDialog.close();
+  }
+  selectedTextValue = "";
+  selectedSourceUrl = "";
+  selectedPageTitle = "";
+  detectedLanguage = null;
+  savedSummaryIdForCurrentSelection = null;
+  savedSummaryTextForCurrentSelection = "";
+  savedSummaryForCurrentSelection = false;
+  geminiConsentInput.checked = false;
+  geminiSubmitStatusElement.textContent = "";
+  summaryOutputElement.value = "";
+  clearTranslation();
+  translationControlsElement.hidden = true;
+  summarySectionElement.hidden = true;
+  saveSummaryButton.hidden = true;
+  saveSummaryButton.disabled = false;
+  newSummaryButton.disabled = false;
+  saveStatusElement.textContent = "";
+  modelProgressElement.hidden = true;
+  modelProgressElement.value = 0;
+  summarizeButton.textContent = "다시 요약하기";
+  summarizeButton.hidden = true;
+  summarizeButton.disabled = true;
+  selectionCountElement.hidden = true;
+  selectionCountElement.textContent = "";
+  newSummaryToolbarElement.hidden = true;
+  statusElement.textContent = "웹페이지에서 다른 텍스트를 선택하고 ClipMind 버튼을 눌러 새 요약을 시작하세요.";
+  setAiStatus("");
+  console.debug("[ClipMind:summary]", {
+    event: "new-summary-started",
+    status: "ready-for-selection",
+    hadSelection,
+    hadSummary
+  });
 }
 
 async function prepareGeminiSummary(requestRevision) {
@@ -676,7 +1080,6 @@ async function prepareGeminiSummary(requestRevision) {
         ? "Google API 접근 권한을 허용한 뒤 이번 요약 전송에 동의해 주세요."
         : "이번 요약을 위해 선택한 텍스트를 Gemini API로 보내는 데 동의해 주세요.";
   geminiSubmitButton.textContent = geminiApiKey ? "동의하고 요약하기" : "저장 후 동의하고 요약하기";
-  setAiStatus("한국어 요약을 준비하고 있습니다.");
   console.debug("[ClipMind:summary]", {
     event: "provider-selected",
     provider: "gemini",
@@ -728,8 +1131,9 @@ async function submitGeminiSummary() {
   const characterCount = Array.from(selectedTextValue).length;
   geminiConsentInput.checked = false;
   geminiSubmitButton.disabled = true;
-  geminiSubmitStatusElement.textContent = "동의한 선택 텍스트로 한국어 요약을 만드는 중입니다.";
-  setAiStatus("한국어 요약을 만들고 있습니다.");
+  geminiSubmitStatusElement.textContent = "요약을 시작합니다.";
+  statusElement.textContent = "요약을 시작합니다.";
+  setAiStatus("");
   console.debug("[ClipMind:gemini]", {
     event: "user-consented-request",
     characterCount
@@ -746,7 +1150,8 @@ async function submitGeminiSummary() {
     }
 
     displaySummary(summary);
-    setAiStatus("요약이 완료되었습니다. 필요하면 내용을 수정할 수 있습니다.");
+    statusElement.textContent = "";
+    setAiStatus("");
     pendingGeminiSummaryRevision = null;
     geminiSettingsDialog.close();
     console.debug("[ClipMind:gemini]", {
@@ -783,10 +1188,13 @@ async function summarizeSelection() {
 
   const requestRevision = selectionRevision;
   let retryNeeded = true;
+  clearTranslation();
+  translationControlsElement.hidden = detectedLanguage !== "en";
   summarizeButton.hidden = true;
   summarizeButton.disabled = true;
   modelProgressElement.hidden = true;
-  setAiStatus("선택한 글의 언어를 확인하고 있습니다.");
+  statusElement.textContent = "요약을 시작합니다.";
+  setAiStatus("");
 
   try {
     if (!detectedLanguage) {
@@ -798,7 +1206,6 @@ async function summarizeSelection() {
           }
           modelProgressElement.hidden = false;
           modelProgressElement.value = Math.max(0, Math.min(1, progress));
-          setAiStatus(`언어 감지 모델을 다운로드하는 중입니다 (${Math.round(progress * 100)}%).`);
         }
       );
       if (requestRevision !== selectionRevision) {
@@ -828,7 +1235,6 @@ async function summarizeSelection() {
 
     const modelNeedsDownload = availability === "downloadable";
     if (availability === "downloading") {
-      setAiStatus("요약 모델을 다운로드 중입니다. 완료될 때까지 기다린 뒤 다시 확인해 주세요.");
       return;
     }
 
@@ -836,8 +1242,6 @@ async function summarizeSelection() {
       throw new Error("요약 모델의 사용 가능 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
     }
 
-    const languageLabel = detectedLanguage === "ko" ? "한국어" : "영어";
-    setAiStatus(`${languageLabel} 요약을 만드는 중입니다.`);
     modelProgressElement.value = 0;
     modelProgressElement.hidden = !modelNeedsDownload;
 
@@ -849,9 +1253,6 @@ async function summarizeSelection() {
           return;
         }
         modelProgressElement.value = Math.max(0, Math.min(1, progress));
-        if (modelNeedsDownload) {
-          setAiStatus(`요약 모델을 다운로드하는 중입니다 (${Math.round(progress * 100)}%).`);
-        }
       }
     );
     if (requestRevision !== selectionRevision) {
@@ -864,7 +1265,8 @@ async function summarizeSelection() {
 
     displaySummary(summary);
     modelProgressElement.hidden = true;
-    setAiStatus("요약이 완료되었습니다. 필요하면 내용을 수정할 수 있습니다.");
+    statusElement.textContent = "";
+    setAiStatus("");
     retryNeeded = false;
     console.debug("[ClipMind:summary]", {
       event: "summary-completed",
@@ -886,8 +1288,93 @@ async function summarizeSelection() {
 }
 
 summarizeButton.addEventListener("click", summarizeSelection);
+newSummaryButton.addEventListener("click", startNewSummary);
 summaryViewButton.addEventListener("click", () => updateActiveView("summary"));
 savedViewButton.addEventListener("click", () => updateActiveView("saved"));
+
+async function translateCurrentSummary() {
+  const summary = summaryOutputElement.value.trim();
+  if (detectedLanguage !== "en" || !summary) {
+    translationStatusElement.textContent = "번역할 영어 요약문이 없습니다.";
+    return;
+  }
+
+  const requestRevision = selectionRevision;
+  translateSummaryButton.disabled = true;
+  translationStatusElement.textContent = "번역 모델을 확인하고 있습니다. 처음에는 모델 다운로드가 필요할 수 있습니다.";
+  translationProgressElement.hidden = true;
+  translationProgressElement.value = 0;
+  console.debug("[ClipMind:translation]", {
+    event: "summary-translation-started",
+    status: "processing",
+    characterCount: Array.from(summary).length
+  });
+  try {
+    const translation = await ClipMindTranslator.translate(summary, (progress) => {
+      if (requestRevision !== selectionRevision || summary !== summaryOutputElement.value.trim()) {
+        return;
+      }
+      const percent = Math.round(Math.max(0, Math.min(1, progress)) * 100);
+      translationProgressElement.hidden = false;
+      translationProgressElement.value = Math.max(0, Math.min(1, progress));
+      translationStatusElement.textContent = `번역 모델을 다운로드하는 중입니다 (${percent}%).`;
+    });
+    if (requestRevision !== selectionRevision || summary !== summaryOutputElement.value.trim()) {
+      return;
+    }
+
+    translationSourceSummary = summary;
+    translationOutputElement.value = translation;
+    translationResultElement.hidden = false;
+    translationProgressElement.hidden = true;
+    translationStatusElement.textContent = "한국어 번역을 만들었습니다. 필요하면 수정한 뒤 요약과 함께 저장할 수 있습니다.";
+    translateSummaryButton.textContent = "번역 다시 하기";
+    if (
+      savedSummaryIdForCurrentSelection &&
+      savedSummaryTextForCurrentSelection === summary
+    ) {
+      try {
+        await ClipMindStorage.updateSummary(savedSummaryIdForCurrentSelection, {
+          translation: translationOutputElement.value.trim()
+        });
+        saveStatusElement.textContent = "한국어 번역을 저장한 요약에도 반영했습니다.";
+        void refreshSavedSummaryCount();
+      } catch (error) {
+        console.debug("[ClipMind:translation]", {
+          event: "saved-translation-update-failed",
+          status: "failure",
+          errorName: error instanceof Error ? error.name : "UnknownError"
+        });
+        saveStatusElement.textContent = "번역은 만들었지만 저장 항목에 반영하지 못했습니다. 저장 목록에서 다시 번역해 주세요.";
+      }
+    } else if (savedSummaryIdForCurrentSelection) {
+      saveStatusElement.textContent = "번역은 만들었지만 요약문이 저장 당시와 달라 저장 항목에는 반영하지 않았습니다.";
+    }
+  } catch (error) {
+    if (requestRevision !== selectionRevision) {
+      return;
+    }
+    console.debug("[ClipMind:translation]", {
+      event: "summary-translation-failed",
+      status: "failure",
+      errorName: error instanceof Error ? error.name : "UnknownError"
+    });
+    translationProgressElement.hidden = true;
+    translationStatusElement.textContent = error instanceof Error && error.name.startsWith("ClipMindTranslation")
+      ? error.message
+      : error && error.name === "NotAllowedError"
+        ? "번역 모델을 시작하지 못했습니다. 번역 버튼을 다시 눌러 주세요."
+        : error && error.name === "NetworkError"
+          ? "번역 모델을 다운로드하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
+          : "번역에 실패했습니다. 잠시 후 다시 시도해 주세요. 번역 없이도 요약은 저장할 수 있습니다.";
+  } finally {
+    if (requestRevision === selectionRevision) {
+      translateSummaryButton.disabled = false;
+    }
+  }
+}
+
+translateSummaryButton.addEventListener("click", translateCurrentSummary);
 
 async function saveCurrentSummary() {
   const summary = summaryOutputElement.value.trim();
@@ -901,11 +1388,16 @@ async function saveCurrentSummary() {
 
   const requestRevision = selectionRevision;
   saveSummaryButton.disabled = true;
+  newSummaryButton.disabled = true;
   saveStatusElement.textContent = "요약 결과를 이 기기에 저장하고 있습니다.";
   try {
-    await ClipMindStorage.saveSummary({
+    const translation = translationSourceSummary === summary && translationOutputElement.value.trim()
+      ? translationOutputElement.value.trim()
+      : undefined;
+    const savedItem = await ClipMindStorage.saveSummary({
       summary,
       summaryLang: detectedLanguage,
+      ...(translation ? { translation } : {}),
       sourceUrl: selectedSourceUrl,
       pageTitle: selectedPageTitle,
       folderId: summaryCategorySelect.value || null
@@ -914,9 +1406,35 @@ async function saveCurrentSummary() {
       return;
     }
 
+    savedSummaryIdForCurrentSelection = savedItem.id;
+    savedSummaryTextForCurrentSelection = summary;
     savedSummaryForCurrentSelection = true;
     saveSummaryButton.hidden = true;
-    saveStatusElement.textContent = "요약 결과를 저장했습니다.";
+    let hasSavedTranslation = Boolean(translation);
+    const latestTranslation = translationSourceSummary === summary
+      ? translationOutputElement.value.trim()
+      : "";
+    if (latestTranslation && latestTranslation !== translation) {
+      try {
+        await ClipMindStorage.updateSummary(savedItem.id, { translation: latestTranslation });
+        hasSavedTranslation = true;
+      } catch (error) {
+        console.debug("[ClipMind:translation]", {
+          event: "saved-translation-update-failed",
+          status: "failure",
+          errorName: error instanceof Error ? error.name : "UnknownError"
+        });
+      }
+    }
+    if (hasSavedTranslation) {
+      saveStatusElement.textContent = "요약 결과와 번역을 저장했습니다.";
+    } else if (latestTranslation) {
+      saveStatusElement.textContent = "요약 결과는 저장했지만 번역을 반영하지 못했습니다. 저장 목록에서 다시 번역해 주세요.";
+    } else if (detectedLanguage === "en") {
+      saveStatusElement.textContent = "요약 결과를 번역 없이 저장했습니다. 저장 목록에서 번역을 다시 시도할 수 있습니다.";
+    } else {
+      saveStatusElement.textContent = "요약 결과를 저장했습니다.";
+    }
     void refreshSavedSummaryCount();
   } catch (error) {
     if (requestRevision !== selectionRevision) {
@@ -930,8 +1448,11 @@ async function saveCurrentSummary() {
       ? error.message
       : "요약 결과를 저장하지 못했습니다. 저장소 상태를 확인한 뒤 다시 시도해 주세요.";
   } finally {
-    if (requestRevision === selectionRevision && !savedSummaryForCurrentSelection) {
-      saveSummaryButton.disabled = false;
+    if (requestRevision === selectionRevision) {
+      newSummaryButton.disabled = false;
+      if (!savedSummaryForCurrentSelection) {
+        saveSummaryButton.disabled = false;
+      }
     }
   }
 }

@@ -64,6 +64,8 @@ globalThis.ClipMindStorage = (() => {
         typeof item.sourceUrl !== "string" ||
         typeof item.pageTitle !== "string" ||
         typeof item.createdAt !== "string" ||
+        (item.translation !== undefined &&
+          (item.summaryLang !== "en" || typeof item.translation !== "string" || !item.translation.trim())) ||
         (item.fileName !== undefined && typeof item.fileName !== "string") ||
         (item.folderId !== undefined && item.folderId !== null && typeof item.folderId !== "string")
       ) {
@@ -149,6 +151,12 @@ globalThis.ClipMindStorage = (() => {
     if (input.summaryLang !== "ko" && input.summaryLang !== "en") {
       throw createError("ClipMindStorageInvalidLanguageError", "요약 언어를 확인할 수 없습니다.");
     }
+    if (
+      input.translation !== undefined &&
+      (input.summaryLang !== "en" || typeof input.translation !== "string" || !input.translation.trim())
+    ) {
+      throw createError("ClipMindStorageInvalidTranslationError", "영어 요약에 사용할 한국어 번역을 확인할 수 없습니다.");
+    }
     if (typeof input.pageTitle !== "string") {
       throw createError("ClipMindStorageInvalidPageTitleError", "원문 페이지 제목을 확인할 수 없습니다.");
     }
@@ -176,6 +184,7 @@ globalThis.ClipMindStorage = (() => {
     return {
       summary: input.summary.trim(),
       summaryLang: input.summaryLang,
+      translation: input.translation === undefined ? undefined : input.translation.trim(),
       sourceUrl,
       pageTitle: input.pageTitle,
       fileName: validateFileName(
@@ -203,6 +212,7 @@ globalThis.ClipMindStorage = (() => {
       fileName: validatedInput.fileName,
       summary: validatedInput.summary,
       summaryLang: validatedInput.summaryLang,
+      ...(validatedInput.translation ? { translation: validatedInput.translation } : {}),
       sourceUrl: validatedInput.sourceUrl,
       pageTitle: validatedInput.pageTitle,
       folderId: validatedInput.folderId,
@@ -217,7 +227,8 @@ globalThis.ClipMindStorage = (() => {
       event: "summary-saved",
       folderAssigned: Boolean(item.folderId),
       summaryCharacterCount: Array.from(item.summary).length,
-      hasSourceUrl: Boolean(item.sourceUrl)
+      hasSourceUrl: Boolean(item.sourceUrl),
+      hasTranslation: Boolean(item.translation)
     });
     return item;
   }
@@ -360,8 +371,14 @@ globalThis.ClipMindStorage = (() => {
       }
       updatedFields.folderId = updates.folderId;
     }
+    if (Object.prototype.hasOwnProperty.call(updates, "translation")) {
+      if (item.summaryLang !== "en" || typeof updates.translation !== "string" || !updates.translation.trim()) {
+        throw createError("ClipMindStorageInvalidTranslationError", "영어 요약에 사용할 한국어 번역을 확인할 수 없습니다.");
+      }
+      updatedFields.translation = updates.translation.trim();
+    }
     if (Object.keys(updatedFields).length === 0) {
-      throw createError("ClipMindStorageInvalidInputError", "변경할 파일 이름이나 카테고리를 지정해 주세요.");
+      throw createError("ClipMindStorageInvalidInputError", "변경할 파일 이름, 카테고리 또는 번역을 지정해 주세요.");
     }
 
     await chrome.storage.local.set({
@@ -372,7 +389,9 @@ globalThis.ClipMindStorage = (() => {
     console.debug("[ClipMind:storage]", {
       event: Object.prototype.hasOwnProperty.call(updatedFields, "fileName")
         ? "summary-renamed"
-        : "summary-category-updated",
+        : Object.prototype.hasOwnProperty.call(updatedFields, "translation")
+          ? "summary-translation-updated"
+          : "summary-category-updated",
       categoryAssigned: Object.prototype.hasOwnProperty.call(updatedFields, "folderId")
         ? Boolean(updatedFields.folderId)
         : undefined
